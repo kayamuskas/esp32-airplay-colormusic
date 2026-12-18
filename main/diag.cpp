@@ -20,7 +20,7 @@ extern "C" {
 
 // ------------------------------------------------------------------ log ring
 
-static constexpr size_t kLogSize = 12 * 1024;
+static constexpr size_t kLogSize = 8 * 1024;
 static char g_ring[kLogSize];
 static size_t g_head = 0;		// next write position
 static bool g_wrapped = false;

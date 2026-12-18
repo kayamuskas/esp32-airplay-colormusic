@@ -328,13 +328,15 @@ static void led_task(void *arg) {
 
 		if (now - log_timer > 30000) {	// PCM stats every 30 s (log buffer is small)
 			uint32_t rx_frames = 0;
+			uint32_t elapsed = now - log_timer;
 			log_timer = now;
 			portENTER_CRITICAL(&g_pcm_mux);
 			rx_frames = g_pcm_rx_frames;
 			g_pcm_rx_frames = 0;
 			portEXIT_CRITICAL(&g_pcm_mux);
-			ESP_LOGI(TAG, "PCM fps=%u, avg L/R=%.1f/%.1f, level L/R=%.1f/%.1f",
-					 rx_frames, last_avg_l, last_avg_r, last_level_l, last_level_r);
+			ESP_LOGI(TAG, "PCM fps=%u, avg L/R=%.1f/%.1f, level L/R=%.1f/%.1f, heap %lu (min %lu)",
+					 (unsigned)((uint64_t)rx_frames * 1000 / (elapsed ? elapsed : 1)), last_avg_l, last_avg_r, last_level_l, last_level_r,
+					 (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size());
 		}
 
 		vTaskDelay(pdMS_TO_TICKS(kMainLoopMs));
@@ -385,14 +387,16 @@ static bool raop_cmd_cb(raop_event_t event, ...) {
 		g_pcm_rx_frames = 0;
 		g_pcm_activity = false;
 		portEXIT_CRITICAL(&g_pcm_mux);
-		ESP_LOGI(TAG, "RAOP session setup");
+		ESP_LOGI(TAG, "RAOP session setup (heap free %lu, min %lu)",
+				 (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size());
 		break;
 	}
 	case RAOP_STREAM:
 		portENTER_CRITICAL(&g_stream_lock);
 		g_streaming = true;
 		portEXIT_CRITICAL(&g_stream_lock);
-		ESP_LOGI(TAG, "RAOP stream started");
+		ESP_LOGI(TAG, "RAOP stream started (heap free %lu, min %lu)",
+				 (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size());
 		break;
 	case RAOP_PLAY:
 		portENTER_CRITICAL(&g_stream_lock);

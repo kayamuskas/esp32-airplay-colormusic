@@ -1,7 +1,7 @@
 // HTTP firmware update ("over the air").
 //
 //   GET  /       -> JSON status (diag_state_json: firmware, WiFi, memory, AirPlay)
-//   GET  /log    -> last ~12 KB of the device log (RAM, lost on reboot)
+//   GET  /log    -> last ~8 KB of the device log (RAM, lost on reboot)
 //   POST /ota    -> body is the raw application image (build/<project>.bin);
 //                   written to the inactive OTA slot, then the device reboots
 //

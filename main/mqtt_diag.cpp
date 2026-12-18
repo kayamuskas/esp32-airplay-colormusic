@@ -181,6 +181,7 @@ void mqtt_diag_start(void) {
 	cfg.session.keepalive = 30;
 	cfg.network.reconnect_timeout_ms = 10000;
 	cfg.buffer.size = 1024;
+	cfg.task.stack_size = 4096;	// plain TCP, no TLS
 
 	g_client = esp_mqtt_client_init(&cfg);
 	if (!g_client) {
