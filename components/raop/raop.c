@@ -24,6 +24,8 @@
 #else
 #include "esp_pthread.h"
 #include "freertos/FreeRTOS.h"
+#include "lwip/sockets.h"
+#include "lwip/tcp.h"
 #include "mdns.h"
 #include "mbedtls/version.h"
 #include <mbedtls/x509.h>
@@ -42,6 +44,16 @@
 
 #define RTSP_STACK_SIZE 	(8*1024)
 #define SEARCH_STACK_SIZE	(3*1024)
+
+// A new RTSP client may take over the session if the current one comes from the
+// same sender (it is restarting) or has not delivered audio for this long
+// (paused, or a sender that went away without TEARDOWN).
+#define RTSP_IDLE_PREEMPT_MS	3000
+
+// TCP keepalive on the RTSP connection: drop senders that vanished without FIN.
+#define RTSP_KEEPALIVE_IDLE_S	10
+#define RTSP_KEEPALIVE_INTVL_S	5
+#define RTSP_KEEPALIVE_COUNT	3
 
 typedef struct raop_ctx_s {
 #ifdef WIN32
@@ -113,9 +125,53 @@ static int 		base64_decode(const char *str, void *data);
 
 
 extern char private_key[];
-enum { RSA_MODE_KEY, RSA_MODE_AUTH };
+
+enum { RSA_MODE_KEY, RSA_MODE_AUTH };
 
 static void on_dmap_string(void *ctx, const char *code, const char *name, const char *buf, size_t len);
+
+// Audio activity tracking (single RAOP instance): the RTP layer gets this wrapper
+// instead of the application callback so the RTSP thread knows whether the
+// current session is actually streaming.
+static raop_data_cb_t	app_data_cb;
+static volatile u32_t	last_audio_ms;
+
+// a sender that keeps the route open sends digital silence: not "streaming"
+#define AUDIO_SILENCE_LEVEL		32
+
+static struct {
+	volatile bool	connected;
+	struct in_addr	peer;
+	volatile u32_t	sessions, takeovers, refused, drops;
+} stats;
+
+static void raop_data_wrap(const u8_t *data, size_t len, u32_t playtime) {
+	const int16_t *pcm = (const int16_t*) data;
+	for (size_t i = 0; data && i < len / 2; i += 8) {		// sparse scan is enough
+		if (pcm[i] > AUDIO_SILENCE_LEVEL || pcm[i] < -AUDIO_SILENCE_LEVEL) {
+			last_audio_ms = gettime_ms();
+			break;
+		}
+	}
+	if (app_data_cb) app_data_cb(data, len, playtime);
+}
+
+/*----------------------------------------------------------------------------*/
+void raop_get_stats(raop_stats_t *st) {
+	u32_t last = last_audio_ms;
+	memset(st, 0, sizeof(*st));
+	st->connected = stats.connected;
+	if (stats.connected) {
+		const uint8_t *a = (const uint8_t*) &stats.peer.s_addr;	// not inet_ntoa: other task
+		snprintf(st->peer, sizeof(st->peer), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+	}
+	st->audio_age_ms = last ? gettime_ms() - last : UINT32_MAX;
+	st->streaming = stats.connected && last && st->audio_age_ms <= RTSP_IDLE_PREEMPT_MS;
+	st->sessions = stats.sessions;
+	st->takeovers = stats.takeovers;
+	st->refused = stats.refused;
+	st->drops = stats.drops;
+}
 
 /*----------------------------------------------------------------------------*/
 struct raop_ctx_s *raop_create(uint32_t host, char *name,
@@ -124,7 +180,8 @@ struct raop_ctx_s *raop_create(uint32_t host, char *name,
 	struct raop_ctx_s *ctx = malloc(sizeof(struct raop_ctx_s));
 	struct sockaddr_in addr;
 	char id[64];
-#ifdef WIN32
+
+#ifdef WIN32
 	socklen_t nlen = sizeof(struct sockaddr);
 	char *txt[] = { "am=airesp32", "tp=UDP", "sm=false", "sv=false", "ek=1",
 					"et=0,1", "md=0,1,2", "cn=0,1", "ch=2",
@@ -161,6 +218,7 @@ struct raop_ctx_s *raop_create(uint32_t host, char *name,
 	ctx->sock = socket(AF_INET, SOCK_STREAM, 0);
 	ctx->cmd_cb = cmd_cb;
 	ctx->data_cb = data_cb;
+	app_data_cb = data_cb;
 	ctx->latency = min(latency, 88200);
 	if (ctx->sock == -1) {
 		LOG_ERROR("Cannot create listening socket", NULL);
@@ -169,7 +227,7 @@ struct raop_ctx_s *raop_create(uint32_t host, char *name,
 	}
 
 	memset(&addr, 0, sizeof(addr));
-	addr.sin_addr.s_addr = host;
+	addr.sin_addr.s_addr = INADDR_ANY;
 	addr.sin_family = AF_INET;
 #ifdef WIN32
 	ctx->port = 0;
@@ -179,7 +237,7 @@ struct raop_ctx_s *raop_create(uint32_t host, char *name,
 	addr.sin_port = htons(ctx->port);
 #endif
 
-	if (bind(ctx->sock, (struct sockaddr *) &addr, sizeof(addr)) < 0 || listen(ctx->sock, 1)) {
+	if (bind(ctx->sock, (struct sockaddr *) &addr, sizeof(addr)) < 0 || listen(ctx->sock, 2)) {
 		LOG_ERROR("Cannot bind or listen RTSP listener: %s", strerror(errno));
 		closesocket(ctx->sock);		
 		free(ctx);
@@ -190,15 +248,19 @@ struct raop_ctx_s *raop_create(uint32_t host, char *name,
 	getsockname(ctx->sock, (struct sockaddr *) &addr, &nlen);
 	ctx->port = ntohs(addr.sin_port);
 #endif
-	ctx->running = true;
-		memcpy(ctx->mac, mac, 6);
+
+	ctx->running = true;
+	
+	memcpy(ctx->mac, mac, 6);
 	snprintf(id, 64, "%02X%02X%02X%02X%02X%02X@%s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], name);
-#ifdef WIN32
+
+#ifdef WIN32
 	// seems that Windows snprintf does not add NULL char if actual size > max
 	id[63] = '\0';
 	ctx->svc = mdnsd_register_svc(ctx->svr, id, "_raop._tcp.local", ctx->port, NULL, (const char**) txt);
 	pthread_create(&ctx->thread, NULL, &rtsp_thread, ctx);
-#else
+
+#else
 	LOG_INFO("starting mDNS with %s", id);
 	mdns_service_add(id, "_raop", "_tcp", ctx->port, (mdns_txt_item_t*) txt, sizeof(txt) / sizeof(mdns_txt_item_t));
 	
@@ -372,6 +434,47 @@ bool raop_cmd(struct raop_ctx_s *ctx, raop_event_t event, void *param) {
 }
 
 /*----------------------------------------------------------------------------*/
+static bool rtsp_may_preempt(raop_ctx_t *ctx, struct in_addr peer) {
+	// same sender reconnecting (e.g. restarted stream) always wins
+	if (peer.s_addr == ctx->peer.s_addr) return true;
+	// otherwise only take over a session that is not delivering audio
+	return !last_audio_ms || gettime_ms() - last_audio_ms > RTSP_IDLE_PREEMPT_MS;
+}
+
+/*----------------------------------------------------------------------------*/
+static void rtsp_close_session(raop_ctx_t *ctx, int sock) {
+	stats.connected = false;
+	cleanup_rtsp(ctx, true);
+	ctx->cmd_cb(RAOP_STOP);
+	closesocket(sock);
+	LOG_INFO("RTSP close %u", sock);
+}
+
+/*----------------------------------------------------------------------------*/
+static void rtsp_set_keepalive(int sock) {
+	int on = 1, idle = RTSP_KEEPALIVE_IDLE_S, intvl = RTSP_KEEPALIVE_INTVL_S, cnt = RTSP_KEEPALIVE_COUNT;
+	setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#ifndef WIN32
+	setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+	setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+	setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#else
+	(void) idle; (void) intvl; (void) cnt;
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+static void rtsp_update_host(raop_ctx_t *ctx, int sock) {
+	// the Apple-Challenge answer must carry the address the sender reached us on,
+	// which may differ from the one at boot after a DHCP change
+	struct sockaddr_in local;
+	socklen_t len = sizeof(local);
+	if (!getsockname(sock, (struct sockaddr*) &local, &len) && local.sin_addr.s_addr != INADDR_ANY) {
+		ctx->host.s_addr = local.sin_addr.s_addr;
+	}
+}
+
+/*----------------------------------------------------------------------------*/
 #ifdef WIN32
 static void *rtsp_thread(void *arg) {
 #else
@@ -383,40 +486,79 @@ static void rtsp_thread(void *arg) {
 	while (ctx->running) {
 		fd_set rfds;
 		struct timeval timeout = {0, 100*1000};
-		int n;
-		bool res = false;
+		int n, maxfd = ctx->sock;
+		bool drop = false;
 
-		if (sock == -1) {
-			struct sockaddr_in peer;
-			socklen_t addrlen = sizeof(struct sockaddr_in);
-
-			sock = accept(ctx->sock, (struct sockaddr*) &peer, &addrlen);
-			ctx->peer.s_addr = peer.sin_addr.s_addr;
-			ctx->abort = false;
-
-			if (sock != -1 && ctx->running) {
-				LOG_INFO("got RTSP connection %u", sock);
-			} else continue;
+		// watch the listening socket too, so a new sender is never left waiting
+		// in the backlog behind a stale session
+		FD_ZERO(&rfds);
+		FD_SET(ctx->sock, &rfds);
+		if (sock != -1) {
+			FD_SET(sock, &rfds);
+			maxfd = max(maxfd, sock);
 		}
 
-		FD_ZERO(&rfds);
-		FD_SET(sock, &rfds);
+		n = select(maxfd + 1, &rfds, NULL, NULL, &timeout);
+		if (!ctx->running) break;
 
-		n = select(sock + 1, &rfds, NULL, NULL, &timeout);
-		
-		if (!n && !ctx->abort) continue;
+		if (n > 0 && FD_ISSET(ctx->sock, &rfds)) {
+			struct sockaddr_in peer;
+			socklen_t addrlen = sizeof(struct sockaddr_in);
+			int new_sock = accept(ctx->sock, (struct sockaddr*) &peer, &addrlen);
 
-		if (n > 0) res = handle_rtsp(ctx, sock);
+			if (new_sock != -1 && ctx->running) {
+				char from[16], cur[16];		// inet_ntoa() has a single static buffer
+				strncpy(from, inet_ntoa(peer.sin_addr), sizeof(from) - 1); from[15] = '\0';
+				strncpy(cur, inet_ntoa(ctx->peer), sizeof(cur) - 1); cur[15] = '\0';
 
-		if (n < 0 || !res || ctx->abort) {
-			cleanup_rtsp(ctx, true);
-			closesocket(sock);
-			LOG_INFO("RTSP close %u", sock);
+				if (sock != -1 && !rtsp_may_preempt(ctx, peer.sin_addr)) {
+					// current sender is streaming: refuse fast instead of a client timeout
+					LOG_INFO("[%p]: refusing RTSP connection from %s, busy with %s", ctx, from, cur);
+					closesocket(new_sock);
+					stats.refused++;
+				} else {
+					if (sock != -1) {
+						LOG_INFO("[%p]: RTSP connection from %s takes over the session of %s", ctx, from, cur);
+						rtsp_close_session(ctx, sock);
+						stats.takeovers++;
+					}
+					sock = new_sock;
+					stats.connected = true;
+					stats.peer = peer.sin_addr;
+					stats.sessions++;
+					ctx->peer.s_addr = peer.sin_addr.s_addr;
+					ctx->abort = false;
+					last_audio_ms = 0;
+					rtsp_set_keepalive(sock);
+					rtsp_update_host(ctx, sock);
+					LOG_INFO("got RTSP connection %u from %s", sock, from);
+				}
+			} else if (new_sock != -1) {
+				closesocket(new_sock);
+			}
+			// a preempted socket must not be looked at below
+			continue;
+		}
+
+		if (sock == -1) {
+			ctx->abort = false;
+			continue;
+		}
+
+		if (n < 0) drop = true;
+		else if (n > 0 && FD_ISSET(sock, &rfds)) drop = !handle_rtsp(ctx, sock);
+		if (ctx->abort) drop = true;
+
+		if (drop) {
+			// a clean TEARDOWN keeps the connection; getting here means error/abort/EOF
+			stats.drops++;
+			rtsp_close_session(ctx, sock);
 			sock = -1;
 		}
 	}
 	
 	if (sock != -1) closesocket(sock);
+	stats.connected = false;
 
 #ifndef WIN32
 	xTaskNotifyGive(ctx->joiner);
@@ -549,7 +691,7 @@ static bool handle_rtsp(raop_ctx_t *ctx, int sock)
 		if ((p = strcasestr(buf, "control_port")) != NULL) sscanf(p, "%*[^=]=%hu", &cport);
 
 		rtp = rtp_init(ctx->peer, ctx->latency,	ctx->rtsp.aeskey, ctx->rtsp.aesiv,
-					   ctx->rtsp.fmtp, cport, tport, buffer, size, ctx->cmd_cb, ctx->data_cb);
+					   ctx->rtsp.fmtp, cport, tport, buffer, size, ctx->cmd_cb, raop_data_wrap);
 						
 		ctx->rtp = rtp.ctx;
 		
@@ -660,8 +802,8 @@ static bool handle_rtsp(raop_ctx_t *ctx, int sock)
 	if (success) {
 		buf = http_send(sock, "RTSP/1.0 200 OK", resp);
 	} else {
+		// the RTSP thread closes the socket when we return false
 		buf = http_send(sock, "RTSP/1.0 503 ERROR", NULL);
-		closesocket(sock);
 	}	
 
 	if (strcmp(method, "OPTIONS")) {
@@ -673,7 +815,7 @@ static bool handle_rtsp(raop_ctx_t *ctx, int sock)
 	kd_free(resp);
 	kd_free(headers);
 
-	return true;
+	return success;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -777,7 +919,8 @@ static void search_remote(void *args) {
  }
 #endif
 
-/*----------------------------------------------------------------------------*/
+
+/*----------------------------------------------------------------------------*/
 static char *rsa_apply(unsigned char *input, int inlen, int *outlen, int mode)
 {
 	const static char super_secret_key[] =

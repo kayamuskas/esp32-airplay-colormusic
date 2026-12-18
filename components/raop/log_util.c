@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include "esp_timer.h"
+#include "esp_log.h"
 #include "log_util.h"
 
 log_level raop_loglevel = lINFO;
@@ -22,6 +23,6 @@ const char *logtime(void) {
 void logprint(const char *fmt, ...) {
 	va_list args;
 	va_start(args, fmt);
-	vprintf(fmt, args);
+	esp_log_writev(ESP_LOG_INFO, "raop", fmt, args);
 	va_end(args);
 }
