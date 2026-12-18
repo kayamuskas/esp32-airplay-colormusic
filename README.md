@@ -42,6 +42,34 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
+## OTA updates
+The firmware runs an HTTP server on port 80:
+- `GET /`: JSON with version, running partition, uptime, free heap.
+- `POST /ota`: raw image (`build/esp32_airplay_colormusic.bin`), written to the inactive slot, then reboot.
+
+The partition table (`partitions.csv`) has two 1.875 MB app slots. **Switching to it needs one USB flash**
+(`idf.py -p PORT flash`, which also writes the new partition table and bootloader). After that:
+```bash
+idf.py build && ./ota.sh            # or ./ota.sh 192.168.8.144
+```
+Rollback is enabled: a new image must reach WiFi + AirPlay start and confirm itself, otherwise
+the next reset boots the previous firmware. Optional upload token: `menuconfig` → `OTA_TOKEN`,
+then `OTA_TOKEN=... ./ota.sh`.
+
+## Diagnostics
+- `GET /`: JSON status (version, partition, uptime, reset reason, IP, RSSI, WiFi disconnects, heap,
+  AirPlay state/sender, counters: sessions, takeovers, refused, drops).
+- `GET /log`: last ~12 KB of the device log (RAM ring buffer, lost on reboot).
+- MQTT (optional, `menuconfig` → `MQTT_URI`, `MQTT_USER`, `MQTT_PASSWORD`): the same status on
+  `esp32-airplay/<mac>/state` every `MQTT_INTERVAL_S` and on AirPlay changes, availability with LWT,
+  Home Assistant discovery (device "ESP32-AirPlay", entities `*.esp32_airplay_*`).
+
+## RTSP sessions
+Only one AirPlay sender is served at a time. A new connection takes over the current session if
+it comes from the same sender, or if the current session has delivered no audible audio for 3 s (paused,
+sending digital silence, or the sender vanished without TEARDOWN). Otherwise the new sender is refused immediately instead
+of hanging. TCP keepalive drops dead senders after ~25 s.
+
 ## Notes
 - The visualizer is VU-style (level bars), not FFT.
 - Low-level background can be a dim hue or a gentle rainbow flow.
