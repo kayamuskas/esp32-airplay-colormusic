@@ -11,9 +11,10 @@ extern "C" {
 // Call first thing in app_main.
 void diag_init(void);
 
-// Copy the buffered log, oldest line first. Returns bytes written (no NUL).
-size_t diag_log_snapshot(char *dst, size_t cap);
-size_t diag_log_capacity(void);
+// Walk the buffered log, oldest first, in small pieces (no big allocation).
+// The callback runs outside the lock; return false from it to stop.
+typedef bool (*diag_log_cb_t)(const char *data, size_t len, void *arg);
+void diag_log_foreach(diag_log_cb_t cb, void *arg);
 
 // WiFi disconnect bookkeeping (called from the WiFi event handler).
 void diag_note_wifi_disconnect(uint8_t reason);

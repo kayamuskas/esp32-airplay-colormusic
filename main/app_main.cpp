@@ -326,7 +326,7 @@ static void led_task(void *arg) {
 		FastLED.show();
 		leds_blank = false;
 
-		if (now - log_timer > 1000) {
+		if (now - log_timer > 30000) {	// PCM stats every 30 s (log buffer is small)
 			uint32_t rx_frames = 0;
 			log_timer = now;
 			portENTER_CRITICAL(&g_pcm_mux);

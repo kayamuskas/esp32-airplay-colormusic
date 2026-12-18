@@ -20,7 +20,7 @@ bool		  raop_cmd(struct raop_ctx_s *ctx, raop_event_t event, void *param);
 // Session diagnostics for status pages / MQTT.
 typedef struct {
 	bool		connected;		// an RTSP sender is connected
-	bool		streaming;		// non-silent audio within the last RTSP_IDLE_PREEMPT_MS
+	bool		streaming;		// non-silent audio within the last 15 s (bridges track gaps)
 	char		peer[16];		// sender address while connected
 	uint32_t	audio_age_ms;	// since last non-silent audio (UINT32_MAX = never)
 	uint32_t	sessions;		// RTSP connections accepted

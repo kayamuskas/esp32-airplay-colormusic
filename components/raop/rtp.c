@@ -738,7 +738,16 @@ static void rtp_thread_func(void *arg) {
 
 				// something is wrong, we should not have such gap
 				if (remote_gap > 10000) {
-					LOG_WARN("discarding remote timing information %u", remote_gap);
+					// senders (e.g. Music Assistant) often report time slightly backwards,
+					// which wraps here: log at most once a minute to keep the log readable
+					static u32_t last_log, skipped;
+					if (gettime_ms() - last_log > 60000) {
+						LOG_WARN("discarding remote timing information %u (+%u similar)", remote_gap, skipped);
+						last_log = gettime_ms();
+						skipped = 0;
+					} else {
+						skipped++;
+					}
 					break;
 				}
 

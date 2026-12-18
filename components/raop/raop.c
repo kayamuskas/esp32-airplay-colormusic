@@ -50,6 +50,9 @@
 // (paused, or a sender that went away without TEARDOWN).
 #define RTSP_IDLE_PREEMPT_MS	3000
 
+// "streaming" as reported to diagnostics: bridges gaps between tracks
+#define STREAMING_HOLD_MS		15000
+
 // TCP keepalive on the RTSP connection: drop senders that vanished without FIN.
 #define RTSP_KEEPALIVE_IDLE_S	10
 #define RTSP_KEEPALIVE_INTVL_S	5
@@ -166,7 +169,7 @@ void raop_get_stats(raop_stats_t *st) {
 		snprintf(st->peer, sizeof(st->peer), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
 	}
 	st->audio_age_ms = last ? gettime_ms() - last : UINT32_MAX;
-	st->streaming = stats.connected && last && st->audio_age_ms <= RTSP_IDLE_PREEMPT_MS;
+	st->streaming = stats.connected && last && st->audio_age_ms <= STREAMING_HOLD_MS;
 	st->sessions = stats.sessions;
 	st->takeovers = stats.takeovers;
 	st->refused = stats.refused;

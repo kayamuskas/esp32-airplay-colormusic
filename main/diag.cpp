@@ -63,24 +63,26 @@ void diag_init(void) {
 	if (!g_uart_vprintf) g_uart_vprintf = esp_log_set_vprintf(diag_vprintf);
 }
 
-size_t diag_log_capacity(void) {
-	return kLogSize;
-}
+void diag_log_foreach(diag_log_cb_t cb, void *arg) {
+	char piece[256];
+	size_t start, total;
 
-size_t diag_log_snapshot(char *dst, size_t cap) {
-	size_t out = 0;
 	portENTER_CRITICAL(&g_ring_mux);
-	if (g_wrapped) {
-		size_t tail = kLogSize - g_head;
-		size_t n = tail < cap ? tail : cap;
-		memcpy(dst, g_ring + g_head, n);
-		out = n;
-	}
-	size_t n = g_head < cap - out ? g_head : cap - out;
-	memcpy(dst + out, g_ring, n);
-	out += n;
+	start = g_wrapped ? g_head : 0;
+	total = g_wrapped ? kLogSize : g_head;
 	portEXIT_CRITICAL(&g_ring_mux);
-	return out;
+
+	// new lines written meanwhile may overwrite the oldest part: harmless for a log
+	for (size_t done = 0; done < total;) {
+		size_t n = total - done < sizeof(piece) ? total - done : sizeof(piece);
+		size_t pos = (start + done) % kLogSize;
+		if (n > kLogSize - pos) n = kLogSize - pos;
+		portENTER_CRITICAL(&g_ring_mux);
+		memcpy(piece, g_ring + pos, n);
+		portEXIT_CRITICAL(&g_ring_mux);
+		if (!cb(piece, n, arg)) return;
+		done += n;
+	}
 }
 
 // ------------------------------------------------------------------ counters

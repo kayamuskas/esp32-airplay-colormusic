@@ -11,7 +11,6 @@
 
 #include "ota_server.h"
 
-#include <stdlib.h>
 #include "diag.h"
 
 #include <string.h>
@@ -49,15 +48,14 @@ static esp_err_t status_get(httpd_req_t *req) {
 	return httpd_resp_send(req, buf, n);
 }
 
+static bool log_chunk(const char *data, size_t len, void *arg) {
+	return httpd_resp_send_chunk((httpd_req_t *)arg, data, len) == ESP_OK;
+}
+
 static esp_err_t log_get(httpd_req_t *req) {
-	size_t cap = diag_log_capacity();
-	char *buf = (char *)malloc(cap);
-	if (!buf) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
-	size_t n = diag_log_snapshot(buf, cap);
 	httpd_resp_set_type(req, "text/plain; charset=utf-8");
-	esp_err_t err = httpd_resp_send(req, buf, n);
-	free(buf);
-	return err;
+	diag_log_foreach(log_chunk, req);
+	return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
 static void reboot_task(void *arg) {
