@@ -28,4 +28,33 @@ config LED_BRIGHTNESS
 	int "LED brightness (0-255)"
 	default 96
 
+config OTA_TOKEN
+	string "OTA upload token (empty = no check)"
+	default ""
+	help
+		If set, POST /ota requires the header "X-OTA-Token: <value>".
+
+config MQTT_URI
+	string "MQTT broker URI for diagnostics (empty = off)"
+	default ""
+	help
+		e.g. mqtt://192.168.8.220:1883. Publishes status with Home Assistant discovery.
+
+config MQTT_USER
+	string "MQTT username"
+	default ""
+
+config MQTT_PASSWORD
+	string "MQTT password"
+	default ""
+
+config MQTT_DISCOVERY_PREFIX
+	string "Home Assistant discovery prefix"
+	default "homeassistant"
+
+config MQTT_INTERVAL_S
+	int "MQTT status interval (s)"
+	default 30
+	range 5 3600
+
 endmenu

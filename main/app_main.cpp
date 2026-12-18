@@ -25,6 +25,10 @@ extern "C" {
 #include "raop.h"
 }
 
+#include "diag.h"
+#include "mqtt_diag.h"
+#include "ota_server.h"
+
 #include <FastLED.h>
 
 static const char *TAG = "airplay_viz";
@@ -428,9 +432,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 	if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
 		esp_wifi_connect();
 	} else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+		const wifi_event_sta_disconnected_t *ev = (const wifi_event_sta_disconnected_t *)event_data;
 		xEventGroupClearBits(g_wifi_event_group, kWifiConnectedBit);
+		diag_note_wifi_disconnect(ev ? ev->reason : 0);
 		esp_wifi_connect();
-		ESP_LOGW(TAG, "WiFi disconnected, retrying");
+		ESP_LOGW(TAG, "WiFi disconnected (reason %d), retrying", ev ? ev->reason : -1);
 	} else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
 		xEventGroupSetBits(g_wifi_event_group, kWifiConnectedBit);
 		ESP_LOGI(TAG, "WiFi connected");
@@ -491,9 +497,19 @@ static void raop_start_after_wifi() {
 	}
 
 	ESP_LOGI(TAG, "mDNS/Bonjour advertisement started");
+
+	// HTTP for status and updates; advertise it so http://<hostname>.local works
+	ota_server_start();
+	mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
+	mqtt_diag_start();
+
+	// WiFi + AirPlay are up: keep this firmware (cancels OTA rollback)
+	ota_mark_app_valid();
 }
 
 extern "C" void app_main(void) {
+	diag_init();
+	ESP_LOGI(TAG, "boot, reset reason: %s", diag_reset_reason());
 	ESP_ERROR_CHECK(nvs_flash_init());
 	wifi_init_sta();
 
