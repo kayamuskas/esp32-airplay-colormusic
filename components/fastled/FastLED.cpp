@@ -2,6 +2,7 @@
 
 #include "esp_log.h"
 #include "led_strip.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "fastled_shim";
 
@@ -80,10 +81,18 @@ void CFastLED::setBrightness(uint8_t brightness) {
 void CFastLED::show() {
 	if (!g_strip || !g_leds) return;
 
+	uint32_t scale = g_brightness;
+#if CONFIG_LED_MAX_MA > 0
+	uint32_t sum = 0;
+	for (int i = 0; i < g_led_count; ++i) sum += g_leds[i].r + g_leds[i].g + g_leds[i].b;
+	uint32_t ma = (uint32_t)((uint64_t)sum * g_brightness * 20 / (255 * 255));
+	if (ma > CONFIG_LED_MAX_MA) scale = scale * CONFIG_LED_MAX_MA / ma;
+#endif
+
 	for (int i = 0; i < g_led_count; ++i) {
-		uint8_t r = (uint8_t)((g_leds[i].r * g_brightness) / 255);
-		uint8_t g = (uint8_t)((g_leds[i].g * g_brightness) / 255);
-		uint8_t b = (uint8_t)((g_leds[i].b * g_brightness) / 255);
+		uint8_t r = (uint8_t)((g_leds[i].r * scale) / 255);
+		uint8_t g = (uint8_t)((g_leds[i].g * scale) / 255);
+		uint8_t b = (uint8_t)((g_leds[i].b * scale) / 255);
 		led_strip_set_pixel(g_strip, i, r, g, b);
 	}
 	led_strip_refresh(g_strip);

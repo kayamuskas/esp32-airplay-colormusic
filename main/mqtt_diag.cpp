@@ -2,6 +2,10 @@
 //
 //   <base>/availability   online / offline (retained, LWT)
 //   <base>/state          diag_state_json(), every CONFIG_MQTT_INTERVAL_S and on AirPlay changes
+//   <base>/light/set      Home Assistant JSON light command
+//   <base>/light/state    lamp state (retained)
+//   <base>/music/set      ON / OFF: light-music overlay on top of the lamp
+//   <base>/music/state    (retained)
 //   <prefix>/<component>/<node>/<key>/config   discovery (retained)
 //
 // base = esp32-airplay/<mac>, node = esp32_airplay_<mac>. Disabled if CONFIG_MQTT_URI is empty.
@@ -12,6 +16,7 @@
 #include <string.h>
 
 #include "diag.h"
+#include "light.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -34,6 +39,10 @@ static char g_node[32];
 static char g_base[48];
 static char g_avty[64];
 static char g_state[64];
+static char g_light_set[64];
+static char g_light_state[64];
+static char g_music_set[64];
+static char g_music_state[64];
 
 struct entity_t {
 	const char *component;	// sensor / binary_sensor
@@ -96,7 +105,31 @@ static void publish_discovery() {
 			ESP_LOGW(TAG, "discovery payload too long for %s", e.key);
 		}
 	}
-	ESP_LOGI(TAG, "discovery published (%u entities)", (unsigned)(sizeof(kEntities) / sizeof(kEntities[0])));
+
+	char effects[96] = "";
+	for (int i = 0, n = 0; i < LIGHT_EFFECT_COUNT; ++i) {
+		n += snprintf(effects + n, sizeof(effects) - n, "%s\"%s\"", i ? "," : "", light_effect_name(i));
+	}
+	snprintf(topic, sizeof(topic), "%s/light/%s/strip/config", CONFIG_MQTT_DISCOVERY_PREFIX, g_node);
+	int n = snprintf(payload, sizeof(payload),
+		"{\"name\":\"LED strip\",\"uniq_id\":\"%s_strip\",\"def_ent_id\":\"light.esp32_airplay_strip\","
+		"\"schema\":\"json\",\"cmd_t\":\"%s\",\"stat_t\":\"%s\",\"ic\":\"mdi:led-strip-variant\","
+		"\"brightness\":true,\"supported_color_modes\":[\"rgb\"],\"transition\":false,\"flash\":false,"
+		"\"effect\":true,\"effect_list\":[%s],\"avty_t\":\"%s\",\"dev\":{\"ids\":[\"%s\"]}}",
+		g_node, g_light_set, g_light_state, effects, g_avty, g_node);
+	if (n > 0 && (size_t)n < sizeof(payload)) {
+		esp_mqtt_client_publish(g_client, topic, payload, n, 1, 1);
+	} else {
+		ESP_LOGW(TAG, "discovery payload too long for light");
+	}
+
+	snprintf(topic, sizeof(topic), "%s/switch/%s/light_music/config", CONFIG_MQTT_DISCOVERY_PREFIX, g_node);
+	n = snprintf(payload, sizeof(payload),
+		"{\"name\":\"Light-music\",\"uniq_id\":\"%s_light_music\",\"def_ent_id\":\"switch.esp32_airplay_light_music\","
+		"\"cmd_t\":\"%s\",\"stat_t\":\"%s\",\"ic\":\"mdi:music-circle\",\"avty_t\":\"%s\",\"dev\":{\"ids\":[\"%s\"]}}",
+		g_node, g_music_set, g_music_state, g_avty, g_node);
+	if (n > 0 && (size_t)n < sizeof(payload)) esp_mqtt_client_publish(g_client, topic, payload, n, 1, 1);
+	ESP_LOGI(TAG, "discovery published (%u entities)", (unsigned)(sizeof(kEntities) / sizeof(kEntities[0])) + 2);
 }
 
 static void publish_state() {
@@ -105,16 +138,49 @@ static void publish_state() {
 	if (n > 0) esp_mqtt_client_publish(g_client, g_state, buf, n, 0, 0);
 }
 
+static void publish_light_state() {
+	char buf[160];
+	int n = light_state_json(buf, sizeof(buf));
+	if (n > 0) esp_mqtt_client_publish(g_client, g_light_state, buf, n, 1, 1);
+	esp_mqtt_client_publish(g_client, g_music_state, light_get().music ? "ON" : "OFF", 0, 1, 1);
+}
+
+static bool topic_is(const esp_mqtt_event_t *ev, const char *topic) {
+	return ev->topic_len == (int)strlen(topic) && memcmp(ev->topic, topic, ev->topic_len) == 0;
+}
+
 static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
 	(void)arg;
 	(void)base;
-	(void)data;
+	esp_mqtt_event_handle_t ev = (esp_mqtt_event_handle_t)data;
 	switch ((esp_mqtt_event_id_t)id) {
 	case MQTT_EVENT_CONNECTED:
 		ESP_LOGI(TAG, "connected to %s", CONFIG_MQTT_URI);
 		esp_mqtt_client_publish(g_client, g_avty, "online", 0, 1, 1);
+		esp_mqtt_client_subscribe_single(g_client, g_light_set, 1);
+		esp_mqtt_client_subscribe_single(g_client, g_music_set, 1);
+		publish_light_state();
 		g_need_discovery = true;	// published from our task, not the MQTT task
 		g_connected = true;
+		break;
+	case MQTT_EVENT_DATA:
+		// commands are ~100 bytes: a message split into chunks is not ours
+		if (ev->data_len != ev->total_data_len) break;
+		if (topic_is(ev, g_music_set)) {
+			bool on = ev->data_len == 2 && memcmp(ev->data, "ON", 2) == 0;
+			light_set_music(on);
+			ESP_LOGI(TAG, "light-music: %s", on ? "on" : "off");
+			publish_light_state();
+			break;
+		}
+		if (!topic_is(ev, g_light_set)) break;
+		if (light_command_json(ev->data, ev->data_len)) {
+			light_state_t st = light_get();
+			ESP_LOGI(TAG, "light: %s %s, brightness %u", st.on ? "on" : "off", light_effect_name(st.effect), st.brightness);
+		} else {
+			ESP_LOGW(TAG, "bad light command");
+		}
+		publish_light_state();
 		break;
 	case MQTT_EVENT_DISCONNECTED:
 		if (g_connected) ESP_LOGW(TAG, "disconnected");
@@ -168,6 +234,10 @@ void mqtt_diag_start(void) {
 	snprintf(g_base, sizeof(g_base), "esp32-airplay/%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	snprintf(g_avty, sizeof(g_avty), "%s/availability", g_base);
 	snprintf(g_state, sizeof(g_state), "%s/state", g_base);
+	snprintf(g_light_set, sizeof(g_light_set), "%s/light/set", g_base);
+	snprintf(g_light_state, sizeof(g_light_state), "%s/light/state", g_base);
+	snprintf(g_music_set, sizeof(g_music_set), "%s/music/set", g_base);
+	snprintf(g_music_state, sizeof(g_music_state), "%s/music/state", g_base);
 
 	esp_mqtt_client_config_t cfg = {};
 	cfg.broker.address.uri = CONFIG_MQTT_URI;

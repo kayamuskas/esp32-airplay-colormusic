@@ -64,6 +64,21 @@ then `OTA_TOKEN=... ./ota.sh`.
   `esp32-airplay/<mac>/state` every `MQTT_INTERVAL_S` and on AirPlay changes, availability with LWT,
   Home Assistant discovery (device "ESP32-AirPlay", entities `*.esp32_airplay_*`).
 
+## Lamp mode
+
+With MQTT enabled the strip also appears in Home Assistant as `light.esp32_airplay_strip`
+(brightness, color, effects). Effects are drawn on the ESP:
+
+- `Solid`: one color
+- `Music`: the VU animation driven by generated beats, without real audio
+- `Fireplace`, `Christmas`, `Aurora`, `Candle`
+
+`switch.esp32_airplay_light_music` shows `Music` on top of the lamp; when it is switched off, the lamp returns
+to its preset (or stays off). Choosing a preset or switching the lamp off by hand also ends it.
+
+Real AirPlay audio has priority; the lamp returns about 3 s after it stops. The lamp is off after a reboot.
+`LED_MAX_MA` (`menuconfig`) limits the estimated strip current, 1500 mA by default.
+
 ## RTSP sessions
 Only one AirPlay sender is served at a time. A new connection takes over the current session if
 it comes from the same sender, or if the current session has delivered no audible audio for 3 s (paused,

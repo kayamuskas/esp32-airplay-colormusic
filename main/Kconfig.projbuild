@@ -28,6 +28,12 @@ config LED_BRIGHTNESS
 	int "LED brightness (0-255)"
 	default 96
 
+config LED_MAX_MA
+	int "LED strip current limit, mA (0 = off)"
+	default 1500
+	help
+		Estimated at 20 mA per color channel. Frames above the limit are dimmed.
+
 config OTA_TOKEN
 	string "OTA upload token (empty = no check)"
 	default ""

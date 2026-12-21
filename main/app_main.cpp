@@ -26,6 +26,7 @@ extern "C" {
 }
 
 #include "diag.h"
+#include "light.h"
 #include "mqtt_diag.h"
 #include "ota_server.h"
 
@@ -50,6 +51,8 @@ static constexpr bool kLowLevelRainbow = true;
 static constexpr float kLowLevelRainbowSpeed = 0.2f;
 // How long to keep "stream active" after last PCM activity.
 static constexpr uint32_t kStreamTimeoutMs = 5000;
+// After real audio, keep the strip dark this long before the lamp returns (track gaps, seeks).
+static constexpr uint32_t kLampReturnMs = 3000;
 // Decay factor when no PCM frames arrive in this cycle.
 static constexpr float kNoDataDecay = 0.98f;
 // Overall smoothing for level response (0..1, higher = smoother).
@@ -145,6 +148,8 @@ static void led_task(void *arg) {
 	bool leds_blank = false;
 	uint32_t log_timer = 0;
 	uint32_t stream_timer = 0;
+	uint32_t real_until = 0;	// last moment real audio was on the strip
+	bool had_real = false;
 
 	float last_avg_l = 0.0f;
 	float last_avg_r = 0.0f;
@@ -166,16 +171,6 @@ static void led_task(void *arg) {
 		portENTER_CRITICAL(&g_stream_lock);
 		streaming = g_streaming;
 		portEXIT_CRITICAL(&g_stream_lock);
-
-		if (!streaming) {
-			if (!leds_blank) {
-				FastLED.clear(true);
-				leds_blank = true;
-			}
-			stream_active = false;
-			vTaskDelay(pdMS_TO_TICKS(100));
-			continue;
-		}
 
 		if (max_ch <= 0) {
 			FastLED.clear(true);
@@ -200,7 +195,9 @@ static void led_task(void *arg) {
 		portEXIT_CRITICAL(&g_pcm_mux);
 
 		uint32_t now = millis();
-		if (activity || frames > 0) {
+		if (!streaming) {
+			stream_active = false;
+		} else if (activity || frames > 0) {
 			stream_timer = now;
 			if (!stream_active) {
 				stream_active = true;
@@ -210,16 +207,37 @@ static void led_task(void *arg) {
 			stream_active = false;
 		}
 
-		if (!stream_active) {
-			if (!leds_blank) {
-				FastLED.clear(true);
-				leds_blank = true;
+		// Who drives the strip: real audio > light-music overlay > lamp > dark
+		bool simulated = false;
+		if (stream_active) {
+			real_until = now;
+			had_real = true;
+			FastLED.setBrightness(CONFIG_LED_BRIGHTNESS);
+		} else {
+			if (had_real && now - real_until > kLampReturnMs) had_real = false;
+			light_state_t lamp = light_get();
+			if ((!lamp.on && !lamp.music) || had_real) {
+				if (!leds_blank) {
+					FastLED.clear(true);
+					leds_blank = true;
+				}
+				vTaskDelay(pdMS_TO_TICKS(streaming ? 20 : 50));
+				continue;
 			}
-			vTaskDelay(pdMS_TO_TICKS(20));
-			continue;
+			FastLED.setBrightness(lamp.brightness);
+			if (!lamp.music && lamp.effect != LIGHT_MUSIC) {
+				light_render(lamp, g_leds, CONFIG_LED_COUNT, now);
+				FastLED.show();
+				leds_blank = false;
+				vTaskDelay(pdMS_TO_TICKS(20));
+				continue;
+			}
+			simulated = true;
 		}
 
-		if (frames > 0) {
+		if (simulated) {
+			last_level_l = last_level_r = light_sim_level(now);
+		} else if (frames > 0) {
 			last_avg_r = (float)sum_r / (float)frames;
 			last_avg_l = (float)sum_l / (float)frames;
 			float RsoundLevel = pcm_to_level(sum_r, frames);
@@ -326,7 +344,7 @@ static void led_task(void *arg) {
 		FastLED.show();
 		leds_blank = false;
 
-		if (now - log_timer > 30000) {	// PCM stats every 30 s (log buffer is small)
+		if (!simulated && now - log_timer > 30000) {	// PCM stats every 30 s (log buffer is small)
 			uint32_t rx_frames = 0;
 			uint32_t elapsed = now - log_timer;
 			log_timer = now;
